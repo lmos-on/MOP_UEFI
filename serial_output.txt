@@ -1,0 +1,12 @@
+LV[INFO] kernel.c:373: VBE BOOT_INFO raw: LFB=0xfd000000 Width=1024 Height=768 BPP=24 VBE1=0x56424531
+BOOTMARK: kernel_main entered
+[NET] UPNP NOTIFY: IP change signal dispatched to gateway
+[NET] PROXY HOP ROTATED -> local_port_base=49152
+[AI-AGENT] SELF-HEALING ENGINE INITIALIZED (PROBES: ACTIVE)
+VBE mapped framebuffer: LFB=0xfd000000 1024x768x24 pitch=3072
+VESA framebuffer active: base=0xfd000000 1024x768x24 pitch=3072
+
+kprintf online: every line below is on VGA + COM1
+self-check: str | X | -42 | 42 | beef | 0xffff800000000000 | -777 | 002a
+PIT divisor=11931 (1193182/100 Hz) -> IRQ0; keyboard on IRQ1; mouse on IRQ12
+PMM: enhanced init complete - 128 MiB RAM, 32768 managed pages

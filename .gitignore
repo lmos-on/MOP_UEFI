@@ -1,0 +1,12 @@
+build/
+*.img
+*.bin
+*.elf
+*.o
+.zig-cache/
+*.log
+*.pdb
+.vscode/
+background.h
+*.ios
+qemu_log.txt
