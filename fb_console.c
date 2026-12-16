@@ -292,9 +292,13 @@ void fb_putc(char c, uint32_t fg, uint32_t bg)
         return;
 
     if (c == '\n') {
-        /* Clear the remainder of the current line with background color
-         * before advancing, so no trailing garbage is left visible. */
-        if (s_cur_col < s_cols) {
+        /* Advance to column 0 of the next row.  The remainder of the
+         * current line (from the cursor to Max_Cols) is cleared first ONLY
+         * when the cursor is past column 0.  When s_cur_col == 0 a '\r'
+         * (or a fresh line) just reset the pen - erasing [0, s_cols) here
+         * would wipe the line that was just printed (this was erasing every
+         * "\r\n"-terminated line off the GOP screen). */
+        if (s_cur_col > 0u && s_cur_col < s_cols) {
             fb_clear_cells(s_cur_row, s_cur_col, s_cols, s_bg);
         }
         s_cur_col = 0;
@@ -368,6 +372,10 @@ void fb_console_cursor_set(int col, int row)
         return;
     if (col < 0) col = 0;
     if (row < 0) row = 0;
+    /* Pin the column into the last valid cell.  Note fb_putc() never parks
+     * the pen at col == s_cols: the moment it reaches Max_Cols it wraps
+     * (col = 0, row++, scrolling at the bottom) before anyone can observe
+     * the end-of-line state, so this clamp only ever sees col < s_cols. */
     if ((uint32_t)col >= s_cols) col = (int)s_cols - 1;
     if ((uint32_t)row >= s_rows) row = (int)s_rows - 1;
     s_cur_col = (uint32_t)col;

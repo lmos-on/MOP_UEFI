@@ -27,6 +27,7 @@
 #include "ai_agent.h"
 #include "gop_vbe.h"
 #include "fb_console.h"
+#include "kernel_events.h"
 
 /* ----------------------------------------------------------------------------
  *  MOP OS - Interactive kernel shell / CLI : implementation (Step 5.1)
@@ -35,21 +36,20 @@
  *
  *  The shell owns a 256-byte line editor fed by TWO hardware streams:
  *
- *    PS/2 keyboard (IRQ1)   keyboard.c keys a scancode, decodes it, and:
- *                              (a) echoes the printable glyph into the VGA
- *                                  text buffer (the ISR does NOT echo '\b';
- *                                  the shell erases it under the input_len
- *                                  guard so the prompt can never be eaten),
- *                              (b) pushes the SAME byte (printable, '\b' or
- *                                  '\n') into a FIFO that keyboard_read()
- *                                  returns from the shell side.
+ *    PS/2 keyboard (IRQ1)   keyboard.c decodes the scancode and pushes the
+ *                              SAME byte (printable, '\b' or '\n') into a
+ *                              FIFO that keyboard_read() returns from the
+ *                              shell side.  The ISR NEVER echoes to the
+ *                              screen: the line editor owns ALL echo, so a
+ *                              typed glyph can never interleave with command
+ *                              output or land on top of the prompt.
  *    Serial COM1 (0x3F8)    serial_getc() polls the 16550 Data-Ready flag.
- *                              Serial bytes reach the sink UNTIMED, so the
- *                              editor echoes them to BOTH VGA and COM1.
  *
- *  Because only ONE sink echoes a given byte, the editor need never fear a
- *  double echo: keyboard bytes = VGA via ISR + serial via shell; serial bytes
- *  = VGA + serial via shell.  Enter and Backspace are fully symmetrical.
+ *  The line editor is the single writer of echoed glyphs to BOTH sinks
+ *  (screen via vga_putc -> fb_putc in GOP text mode, COM1 via serial_putc),
+ *  so nothing can be double-printed and the screen cursor always matches
+ *  the end of what the user typed.  Enter and Backspace go through
+ *  vga_putc('\n') and vga_backspace() respectively.
  *
  *  SCHEDULING
  *
@@ -96,11 +96,11 @@ static void sh_write_both_str(const char* s)
 static void sh_write_both_char(char c)
 {
     /* fb_console treats '\n' as "clear from the cursor to end-of-line, then
-     * advance".  A preceding '\r' would reset the cursor to column 0 and the
-     * '\n' would then ERASE the line we just printed (this is why command
-     * output used to vanish from the GOP screen while COM1 looked fine).
-     * '\n' already starts the next line at column 0, so the fb sink never
-     * gets '\r'; serial keeps CRLF for real terminals. */
+     * advance" (after the fb_putc fix, a leading '\r' reset no longer wipes
+     * the whole line either - only the tail past the last glyph is cleared).
+     * Command output never needs '\r' on the fb sink: '\n' already starts the
+     * next line at column 0, so the fb sink never gets '\r'; serial keeps
+     * CRLF for real terminals. */
     if (c != '\r')
         vga_putc(c);
     serial_putc(c);
@@ -251,15 +251,16 @@ static void sh_prompt(void)
         vga_puts(s_prompt);             /* "mop_8> " - fb cursor advances per char */
         vga_set_attr(VGA_ATTR(VGA_DEF_FG, VGA_DEF_BG));
         serial_puts(s_prompt);
-        /* Re-anchor the software cursor where the prompt ends.  Every
-         * character passes through fb_putc() which already advances
-         * s_cur_col; this read-back + re-set just guarantees the invariant
-         * the line editor relies on: when the user presses a key, the glyph
-         * lands at end-of-prompt, never on top of the prompt itself. */
+        /* Requirement: re-anchor the software cursor DIRECTLY after the
+         * prompt print.  Every prompt character has just passed through
+         * fb_putc() (via vga_putc) which advanced s_cur_col cell by cell;
+         * this read-back + fb_console_cursor_set() guarantees the invariant
+         * the line editor relies on: the pen parks exactly at end-of-prompt,
+         * so the next typed glyph lands on top of nothing. */
         {
             int row = 0, col = 0;
-            fb_console_cursor(&row, &col);
-            fb_console_cursor_set(col, row);
+            fb_console_cursor(&row, &col);      /* row, col <- current pen      */
+            fb_console_cursor_set(col, row);    /* (col, row): pin & re-anchor  */
         }
         irq_restore(irq);
     }
@@ -276,53 +277,62 @@ void shell_set_prompt(const char* prompt)
 /*  Line editor                                                               */
 /* ------------------------------------------------------------------------- */
 
-/* One decoded byte in, zero or one buffer mutation out.  `src` tells us which
- * sink ALREADY echoed the byte so we never print it twice on the same sink. */
+/* One decoded byte in, zero or one buffer mutation out.  The editor is the
+ * single writer of echoed glyphs to the screen and COM1 (vga_putc/serial_putc);
+ * the keyboard ISR only queues bytes into the FIFO. */
+/* A serial terminal that sends CRLF (or LFCR) produces TWO bytes per
+ * physical Enter.  Consume the second half of the pair as a no-op so one
+ * keypress never triggers a second, empty command execution.  The keyboard
+ * ISR only ever produces lone '\n', so the PS/2 path is unaffected. */
+static unsigned char s_last_enter;   /* 0 = none, 1 = '\r', 2 = '\n'          */
+
 static void line_editor(int c, int src)
 {
+    (void)src;   /* the editor owns the echo for both sinks and both sources */
+
     if (c == '\n' || c == '\r') {
-        /* Enter: avanzate to next line on the sink that did NOT already echo,
-         * then run the command, reset the buffer, and re-print the prompt. */
-        if (src == SRC_KEYBOARD)
-            serial_puts("\r\n");       /* VGA already advanced via ISR '\n'  */
-        else {
-            vga_putc('\n');
-            serial_puts("\r\n");
+        if ((c == '\n' && s_last_enter == 1u) ||
+            (c == '\r' && s_last_enter == 2u)) {
+            s_last_enter = 0u;       /* trailing LF/CR of a CRLF pair: swallow */
+            return;
         }
+        s_last_enter = (c == '\r') ? 1u : 2u;
+        /* Enter: advance the screen console to the next line at column 0
+         * (fb_putc('\n') wraps/scrolls at the bottom and never wipes the
+         * line just typed), emit CRLF on COM1 for real terminals, then
+         * run the command, reset the buffer and print the next prompt. */
+        vga_putc('\n');
+        serial_puts("\r\n");
         cmd_execute_line();
         return;
     }
 
-    if (c == '\b' || c == 0x08 || c == 0x7F) {      /* Backspace / DEL                         */
-        if (s_len > 0) {               /* never erase the prompt (mop_8>)       */
-            s_len--;                   /* decrement length counter              */
-            s_line[s_len] = '\0';      /* erase from memory                     */
+    if (c == '\b' || c == 0x08 || c == 0x7F) {      /* Backspace / DEL        */
+        if (s_len > 0) {               /* never erase the prompt (mop_8>)    */
+            s_len--;                   /* decrement length counter           */
+            s_line[s_len] = '\0';      /* erase from memory                  */
+            s_last_enter = 0u;
             /* Visual erase on screen: cursor-back, cell-blank, cursor-back.
-             * Owned here (not in the keyboard ISR) so the erase is applied
-             * exactly when the line buffer is non-empty - a backspace on an
-             * empty line can never eat into the prompt.  vga_backspace()
-             * performs the WHOLE erase (bounds-checked in vga.c). */
+             * Owned by vga_backspace() (bounds-checked); applying it only
+             * when the line buffer is non-empty guarantees a backspace on an
+             * empty line can never nibble into the green prompt. */
             vga_backspace();           /* cursor-back, blank cell, cursor-back */
-            serial_puts("\b \b");      /* serial echo                           */
+            serial_puts("\b \b");      /* serial echo                          */
         }
         return;
     }
 
     /* Printable character: NEVER clear the screen and NEVER re-print the
-     * prompt here.  The glyph is written at the CURRENT cursor cell (the ISR
-     * did it for keyboard bytes; we do it for serial bytes) and the buffer
-     * grows by one byte.  The cursor advance is shared by all writers
-     * (fb_putc), so the text always lands right after the last glyph. */
-    if (c >= 0x20 && c <= 0x7E) {      /* printable ASCII (0-9, A-Z, a-z, ...)   */
-        if (s_len < SHELL_LINE_MAX - 1) {  /* guard against buffer overflow      */
+     * prompt.  The glyph is written at the CURRENT cursor cell (fb_putc
+     * renders the full 8x16 cell and advances the pen exactly one cell,
+     * wrapping to the next row at Max_Cols / scrolling at the bottom) and
+     * the byte is appended to the line buffer. */
+    if (c >= 0x20 && c <= 0x7E) {      /* printable ASCII (0-9, A-Z, a-z, ...)  */
+        if (s_len < SHELL_LINE_MAX - 1) {  /* guard against buffer overflow     */
             s_line[s_len++] = (char)c;
-            if (src == SRC_KEYBOARD) {
-                /* VGA already echoed by the keyboard ISR (keyboard.c). */
-                serial_putc((char)c);
-            } else {
-                vga_putc((char)c);
-                serial_putc((char)c);
-            }
+            s_last_enter = 0u;             /* any printable byte breaks a CR/LF pair */
+            vga_putc((char)c);         /* -> fb_putc in GOP text mode          */
+            serial_putc((char)c);      /* echo to COM1                         */
         }
     }
 }
@@ -350,6 +360,7 @@ static void cmd_help(void)
     sh_printf("  cat <file>       print a text file from the initrd\r\n");
     sh_printf("  mem              PMM + heap memory stats\r\n");
     sh_printf("  exec <elf>       load a ring-3 ELF and run it (user_app.elf)\r\n");
+    sh_printf("  gui              launch the standalone ring-3 GUI (1280x720, ESC to exit)\r\n");
     sh_printf("  shutdown         ACPI poweroff (soft-off to QEMU)\r\n");
     sh_printf("  poweroff         alias of shutdown\r\n");
     sh_printf("  reboot           8042 warm-reset (triple-fault fallback)\r\n");
@@ -554,6 +565,57 @@ static void cmd_exec(const char* arg)
             (long long)sys_exit_code, (unsigned)sys_exit_marker,
             (unsigned)sys_dispatch_count,
             (sys_exit_code == 42 && sys_exit_marker == 0x1337) ? "PASS" : "FAIL");
+}
+
+/* gui - launch the standalone Ring-3 desktop (bin/gui.elf).
+ * The kernel only maps the framebuffer and relays input; every pixel of the
+ * GUI is drawn by the app.  The call site looks EXACTLY like cmd_exec():
+ * elf_load_file() maps the image, switch_to_user() jumps to CPL 3, and the
+ * next line runs when the app either calls SYS_EXIT or dies with a Ring-3
+ * fault (crash recovery in panic.c).  Either way the user lands back at
+ * mop_8> with a fresh console. */
+static void cmd_gui(const char* arg)
+{
+    vfs_node_t* file;
+    uint64_t    entry;
+    uint64_t    t0;
+
+    (void)arg;
+    file = path_resolve("bin/gui.elf");
+    if (!file) {
+        sh_printf("gui: bin/gui.elf not found in the initrd\r\n");
+        return;
+    }
+    if (file->flags & FS_DIRECTORY) {
+        sh_printf("gui: bin/gui.elf is a directory\r\n");
+        return;
+    }
+    if (elf_load_file(file, &entry) != 0) {
+        sh_printf("gui: bin/gui.elf: ELF parse/mmap failed\r\n");
+        return;
+    }
+
+    sh_printf("gui: launching bin/gui.elf @ 1280x720 (ESC quits)\r\n");
+    g_ring3_fault      = 0;             /* per-run crash flag                   */
+    sys_exit_code      = 0xDEADBEEFULL; /* pre-poison: a silent return can't   */
+    sys_exit_marker    = 0;             /* ghost a clean exit                  */
+    sys_dispatch_count = 0;
+    t0 = (uint64_t)timer_ticks;
+
+    switch_to_user((void*)(uintptr_t)entry, (void*)(uintptr_t)USER_STACK_TOP);
+
+    /* ---- Back at CPL 0: either the app called SYS_EXIT, or a Ring-3 fault
+     *      was recovered by the exception handler.  Either path lands here. */
+    kernel_events_set_gui_mode(0);      /* belt & braces: shell keys echo again */
+    vga_clear();                        /* wipe the wallpaper, reset the console */
+
+    if (g_ring3_fault) {
+        sh_printf("gui: ring-3 FAULT recovered - back at mop_8> safely\r\n");
+    } else {
+        sh_printf("gui: exited after %lld ticks | code=%lld marker=0x%x\r\n",
+                  (long long)((uint64_t)timer_ticks - t0),
+                  (long long)sys_exit_code, (unsigned)sys_exit_marker);
+    }
 }
 
 static void cmd_shutdown(void)
@@ -1268,6 +1330,7 @@ static void csh_run(char* line)
     else if (sh_strcmp(tokens[0], "cat") == 0)         cmd_cat(argc > 1 ? tokens[1] : NULL);
     else if (sh_strcmp(tokens[0], "mem") == 0)         cmd_mem();
     else if (sh_strcmp(tokens[0], "exec") == 0)        cmd_exec(argc > 1 ? tokens[1] : NULL);
+    else if (sh_strcmp(tokens[0], "gui") == 0)         cmd_gui(argc > 1 ? tokens[1] : NULL);
     else if (sh_strcmp(tokens[0], "shutdown") == 0)    cmd_shutdown();
     else if (sh_strcmp(tokens[0], "poweroff") == 0)    cmd_shutdown();
     else if (sh_strcmp(tokens[0], "reboot") == 0)      cmd_reboot();

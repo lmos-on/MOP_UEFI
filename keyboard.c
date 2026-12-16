@@ -4,7 +4,6 @@
 #include "pic.h"
 #include "sched.h"
 #include "serial.h"
-#include "vga.h"
 #include "kernel_events.h"
 
 /* ----------------------------------------------------------------------------
@@ -18,7 +17,7 @@
  *  IDT vector 33, and irq_common_stub runs the handler registered below.
  *
  *  The handler then reads DATA PORT 0x60 (which clears the 8042's output
- *  buffer flag in the status port), classifies the byte, and echoes it.
+ *  buffer flag in the status port), classifies the byte, and queues it.
  *
  *  PREFIXES: 0xE0 marks an EXTENDED key (numpad/arrows - ignored here);
  *  shift is tracked from MAKES (0x2A left / 0x36 right) and BREAKS (0xAA /
@@ -26,9 +25,10 @@
  *
  *  INPUT ROUTING (Phase 13.0):
  *  When g_gui_mode == 0, decoded bytes go to the Ring-0 shell FIFO (current
- *  behaviour) and are echoed to VGA.  When g_gui_mode == 1, decoded events go
+ *  behaviour).  The shell's line editor owns all screen/serial echo - the
+ *  ISR never paints a glyph.  When g_gui_mode == 1, decoded events go
  *  to the universal event queue for Ring-3 consumption via sys_get_event();
- *  no VGA echo occurs in GUI mode.
+ *  no screen echo occurs in GUI mode.
  * ------------------------------------------------------------------------- */
 
 #define KB_DATA   0x60            /* PS/2 data port (read = scancode)   */
@@ -208,19 +208,19 @@ static void keyboard_irq_handler(irq_regs_t* regs)
             /* GUI mode: push to universal event queue, no VGA echo. */
             kernel_events_key_event(scancode, s_shift, 1);
         } else {
-            /* Text mode: echo to VGA and push to shell FIFO.  '\b' is NOT
-             * echoed here: the visual erase is owned by the shell editor
-             * (line_editor), which applies it only when the line buffer is
-             * non-empty - an unconditional ISR erase would let a user nibble
-             * through the green "mop_8> " prompt on an empty line. */
-            if (ch != '\b')
-                vga_putc(ch);              /* echo straight to VGA text RAM */
-            if (ch >= 0x20 && ch <= 0x7E) {    /* ... and mirror into the ring   */
+            /* Text mode: NO screen echo here.  The line editor is the single
+             * writer of echoed glyphs to the screen (vga_putc -> fb_putc in
+             * GOP text mode) AND to COM1, so a keystroke can never interleave
+             * with command output or land on top of the "mop_8> " prompt.
+             * The ISR only queues the byte for the shell and mirrors it into
+             * the typed ring. */
+            if (ch >= 0x20 && ch <= 0x7E) {    /* mirror printable bytes into the ring */
                 s_typed[s_typed_len % KB_TYPED_RING] = ch;
                 s_typed_len++;
             }
-            /* Push the byte into the shell FIFO (Step 5.1).  The shell echoes it
-             * to serial and, on backspace/Enter, keeps the VGA editor in sync. */
+            /* Push the byte into the shell FIFO (Step 5.1).  The shell's
+             * line_editor() echoes it to both sinks, handles Enter and owns
+             * the backspace erase. */
             s_fifo[s_fifo_head] = ch;
             s_fifo_head = (s_fifo_head + 1u) % KB_FIFO_SIZE;
             if (s_fifo_head == s_fifo_tail)          /* full: drop the oldest    */

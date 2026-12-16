@@ -3,8 +3,15 @@
 #  MOP OS - UEFI QEMU run rule
 #
 #  Boots build/mopos.img under QEMU with OVMF firmware (UEFI), a q35 machine,
-#  256 MiB RAM, standard VGA and an e1000 NIC backed by user-mode networking.
+#  256 MiB RAM, virtio-gpu and an e1000 NIC backed by user-mode networking.
 #  The AHCI disk image (build/disk.img) is attached for the storage self-tests.
+#
+#  NOTE (Step 13.1): -vga virtio is used instead of -vga std.  With the std
+#  VGA the guest's raw framebuffer writes reach the LFB (proven by kernel-side
+#  readback) but QEMU's scanned-out surface loses late writes to multi-written
+#  cells (the GUI cursor leaves stale "ghost" cells on screen).  virtio-gpu
+#  scans the very same LFB the guest writes, so the Ring-3 GUI renders
+#  correctly.  Revert to "-vga std" here to get the old behaviour back.
 #
 #  Usage : powershell -ExecutionPolicy Bypass -File run.ps1
 # ============================================================================
@@ -35,7 +42,7 @@ if (Test-Path -LiteralPath "C:\Program Files\qemu\share\OVMF.fd") {
     & $QEMU `
         -machine q35 `
         -m 256M `
-        -vga std `
+        -vga virtio `
         -bios "C:\Program Files\qemu\share\OVMF.fd" `
         -drive format=raw,file=$IMG,if=none,id=esp `
         -device ide-hd,drive=esp,bus=ide.0 `
@@ -69,7 +76,7 @@ if (Test-Path -LiteralPath "C:\Program Files\qemu\share\OVMF.fd") {
     & $QEMU `
         -machine q35 `
         -m 256M `
-        -vga std `
+        -vga virtio `
         -boot order=c `
         -drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE `
         -drive if=pflash,format=raw,file=$OVMF_VARS `

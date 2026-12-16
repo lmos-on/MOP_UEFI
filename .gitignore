@@ -10,3 +10,13 @@ build/
 background.h
 *.ios
 qemu_log.txt
+ed25519_priv.key
+ed25519_priv.pem
+*.ko.signed.tmp
+*.ko
+*.ko.signed
+*.ucode
+__pycache__/
+*.pyc
+build_*.txt
+qemu_*.txt

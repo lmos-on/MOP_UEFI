@@ -47,6 +47,12 @@ static inline void cli_and_hlt(void) {
 #include "kernel/resource/resource.h"
 #include "kernel/events/event_queue.h"
 #include "kernel/events/syscall_ext.h"
+#include "lkm.h"   /* lkm_module_t / lkm_load_module / lkm_call_init (LKM_TEST_LOAD) */
+#include "linuxkpi/kpi_init.h"   /* linuxkpi_init(): publish KPI APIs to LKM table */
+
+/* Phase A: local PCI discovery + embedded driver catalog (no network, no load). */
+void dm_probe_hardware(void);
+void lkm_init(void);   /* kernel/lkm.c - LKM export table setup */
 
 /* Freestanding strlen (no libc) */
 static size_t kb_strlen(const char* s)
@@ -818,7 +824,120 @@ void kernel_main(void)
      * the frame, which is the Step 7.1 verdict.  RX is polled once for any
      * chatter QEMU's user-net already delivered. */
     kprintf("\r\n===== Step 7.1 : PCI Bus & Intel e1000 (DMA rings) =====\r\n");
+    lkm_init();            /* must run before any SYS_LOAD_MODULE */
+    linuxkpi_init();       /* Linux KPI bridge APIs -> g_lkm_ksym_table */
+    /* Before pci_init(): LKM exports kmalloc/pci_* that future module
+     * definitions will need at first load - the export table must exist
+     * before any subsystem a module may bind to comes up. */
+#ifdef LKM_TEST_LOAD
+    {
+        /* TEMPORARY, remove after test passes: SIGNED hello.ko pipeline test.
+         * (vfs_* externs omitted: vfs.h is already included at kernel.c:19
+         *  and its real signature is uint32_t vfs_read(..., uint32_t, ...).) */
+        vfs_node_t* f = vfs_resolve(vfs_root, "/hello.ko.signed");
+        if (f) {
+            uint64_t sz = f->size;      /* sign_tool.py output: [16 hdr][ELF][64 sig] */
+            uint8_t* buf = (uint8_t*)kmalloc(sz);
+            if (buf) {
+                uint64_t v = sz - 16u - 64u;   /* ELF bytes only */
+                int b;
+                for (b = 0; b < 8; b++)  buf[b] = (uint8_t)(v >> (8 * b));  /* elf_size u64 LE */
+                for (b = 8; b < 16; b++) buf[b] = 0;                        /* sig_size u64 LE */
+                buf[8] = 64;                                                /* sig_size = 64 (NOT 0) */
+                vfs_read(f, 16, (uint32_t)(sz - 16), buf + 16);             /* [ELF][sig64] */
+                {
+                    lkm_module_t* m = 0;
+                    int rc = lkm_load_module(buf, sz, &m);
+                    kprintf("[LKM-TEST] load rc=%d\r\n", rc);
+                    if (rc == 0 && m) {
+                        int ic = lkm_call_init(m);
+                        kprintf("[LKM-TEST] init rc=%d\r\n", ic);
+
+                        /* TEMPORARY: prove unload (module_exit) + reload. */
+                        {
+                            int uc = lkm_unload_module(m->name);
+                            kprintf("[LKM-TEST] unload rc=%d\r\n", uc);
+                            if (uc == 0) {
+                                /* Force a different allocation address to prove UAF is fixed. */
+                                void* blocker1 = kmalloc(8192);
+                                void* blocker2 = pmm_alloc_block();  /* consume one PMM page */
+                                kprintf("[LKM-TEST] blockers: %p %p\r\n",
+                                        blocker1, blocker2);
+
+                                /* Now reload -- must get a different address, and fresh exports. */
+                                lkm_module_t* m2 = 0;
+                                int rc2 = lkm_load_module(buf, sz, &m2);
+                                kprintf("[LKM-TEST] reload rc=%d addr=%p\r\n",
+                                        rc2, (void*)(m2 ? m2->load_addr : 0));
+
+                                if (rc2 == 0 && m2) {
+                                    int ic2 = lkm_call_init(m2);
+                                    kprintf("[LKM-TEST] reinit rc=%d\r\n", ic2);
+                                }
+
+                                if (blocker1) kfree(blocker1);
+                                if (blocker2) pmm_free_block(blocker2);
+                            }
+                        }
+                    }
+                }
+                kfree(buf);
+            }
+        } else {
+            kprintf("[LKM-TEST] /hello.ko.signed not found in VFS\r\n");
+        }
+    }
+#endif
     pci_init();
+    dm_probe_hardware();
+
+    /* ---- Linux KPI bridge self-test (signed LKM) ----
+     * dm.c is out of scope ([ص5]) and still loads /hello.ko.signed, so the
+     * linuxkpi_test module is delivered through the existing in-kernel
+     * lkm_load_module() path.  The file is signed by tools/sign_tool.py and
+     * packed verbatim into the initrd, exactly like hello.ko.signed. */
+    {
+        vfs_node_t* kpi_file = vfs_resolve(vfs_root, "/linuxkpi_test.ko.signed");
+        if (kpi_file) {
+            uint64_t sz = kpi_file->size;   /* [16 hdr][ELF][88-byte sig] */
+            uint8_t* buf = (uint8_t*)kmalloc(sz);
+            if (buf) {
+                int b;
+                for (b = 0; b < 8; b++)
+                    buf[b] = (uint8_t)((sz - 16u - 88u) >> (8 * b));
+                for (b = 8; b < 16; b++)
+                    buf[b] = 0;
+                buf[8] = 88;                /* sig_size (u64 LE) */
+                vfs_read(kpi_file, 16, (uint32_t)(sz - 16), buf + 16);
+                {
+                    lkm_module_t* kpi_mod = 0;
+                    int krc = lkm_load_module(buf, sz, &kpi_mod);
+                    kprintf("[KPI-TEST] signed module load rc=%d\r\n", krc);
+                }
+                kfree(buf);
+            } else {
+                kprintf("[KPI-TEST] buffer OOM\r\n");
+            }
+        } else {
+            kprintf("[KPI-TEST] /linuxkpi_test.ko.signed not found\r\n");
+        }
+    }
+
+    /* Step 7.1b : the signed-module pipeline now runs from Ring-3.  The old
+     * in-kernel LKM_TEST_LOAD harness is compiled out (build.ps1 no longer
+     * passes -DLKM_TEST_LOAD); dm.elf reads /hello.ko.signed from the initrd
+     * via SYS_OPEN_FILE/SYS_READ_FILE and delivers the file VERBATIM to
+     * SYS_LOAD_MODULE (signature gate ON).  Pinned to the BSP: the PIT
+     * scheduler picks it up while the boot task continues Step 7.1. */
+    {
+        uint64_t dm_entry = 0;
+        process_t* dm_proc = process_create_app_on_cpu("dm.elf", &dm_entry, 0);
+        if (dm_proc)
+            kprintf("[DM-BOOT] spawned dm.elf pid=%d entry=%p\r\n",
+                    dm_proc->pid, (void*)(uintptr_t)dm_entry);
+        else
+            kprintf("[DM-BOOT] dm.elf spawn FAILED (missing from initrd?)\r\n");
+    }
 
     {
         /* Raw broadcast frame: ff:ff:ff:ff:ff:ff | our MAC | 0x88B5

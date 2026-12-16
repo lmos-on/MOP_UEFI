@@ -198,6 +198,43 @@ const uint8_t* net_rotate_mac(void)
     return g_net_mac;
 }
 
+/* ---- Runtime interface addresses (Step 13.4) ------------------------------ */
+
+/* The address pair the stack is configured with.  They are the defaults
+ * until a lease renewal moves them; every consumer (ARP, ICMP, the GUI's
+ * network menu) reads them through the accessors below. */
+static uint32_t g_ip_addr = NET_IP;
+static uint32_t g_gw_addr = NET_GW;
+
+uint32_t net_get_ip(void)
+{
+    return g_ip_addr;
+}
+
+uint32_t net_get_gateway(void)
+{
+    return g_gw_addr;
+}
+
+/* Renew the lease the same way the kernel does at boot (Step 11.2): rotate
+ * the MAC, then re-learn the gateway.  The gateway mapping we cached under
+ * the old identity is stale, so the ARP table is dropped first. */
+int net_dhcp_renew(void)
+{
+    const uint8_t* mac = net_rotate_mac();
+    int ok;
+
+    arp_flush();
+
+    ok = arp_resolve(g_gw_addr, 3u, 100u);
+
+    kprintf("[NET] DHCP renew: MAC %x:%x:%x:%x:%x:%x, gateway %s %s\r\n",
+            (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
+            (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5],
+            net_ip_str(g_gw_addr), ok ? "re-resolved" : "UNREACHABLE");
+    return ok;
+}
+
 void net_upnp_reset(void)
 {
     kprintf("[NET] UPNP GATEWAY DISCONNECT SIGNAL SENT -> WAN PUBLIC IP RESET TRIGGERED\r\n");

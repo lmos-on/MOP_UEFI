@@ -132,6 +132,17 @@ void net_init(void);
 void net_spoof_mac(void);
 const uint8_t* net_rotate_mac(void);
 
+/* Step 13.4: the interface address pair the stack is really using.  The
+ * GUI's network menu reads them through these accessors, so the menu always
+ * shows the live address instead of a hard-coded constant. */
+uint32_t net_get_ip(void);
+uint32_t net_get_gateway(void);
+
+/* Renew the interface lease: rotate the MAC (the kernel's DHCP-renewal
+ * trigger, see Step 11.2), drop the stale ARP entries and re-resolve the
+ * gateway.  Returns 1 when the gateway answered, 0 on timeout. */
+int net_dhcp_renew(void);
+
 /* Step 11.3: UPnP gateway reset trigger. */
 void net_upnp_reset(void);
 

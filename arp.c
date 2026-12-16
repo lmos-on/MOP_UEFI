@@ -46,6 +46,14 @@ void arp_update(uint32_t ip, const uint8_t* mac)
     s_tab[i].valid = 1;
 }
 
+void arp_flush(void)
+{
+    unsigned i;
+
+    for (i = 0; i < ARP_TABLE_N; i++)
+        s_tab[i].valid = 0;
+}
+
 static void arp_log_mac(const uint8_t* mac)
 {
     kprintf("%x:%x:%x:%x:%x:%x",

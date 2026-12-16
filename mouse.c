@@ -225,8 +225,11 @@ static void mouse_process_packet(void)
 
     {
         static uint32_t dbg_count = 0;
+        /* Opt-in PS/2 packet dump (default OFF): set g_mouse_debug = 1 to
+         * echo one packet in every 16 to the consoles while debugging. */
+        static volatile uint8_t g_mouse_debug = 0;
         ++dbg_count;
-        if ((dbg_count & 0x0Fu) == 1u) {
+        if (g_mouse_debug && (dbg_count & 0x0Fu) == 1u) {
             kprintf("MOUSE: FLAGS=0x%x X=%d Y=%d BTN=0x%x\r\n",
                     (unsigned)b0, (int)sdx, (int)sdy, (unsigned)buttons);
         }

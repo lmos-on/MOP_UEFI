@@ -47,6 +47,7 @@ extern smp_cpu_block
 global syscall_entry
 global switch_to_user
 global syscall_exit_to_kernel
+global ring3_crash_abort
 global process_user_restart
 
 ; ---------------------------------------------------------------------------.
@@ -210,6 +211,28 @@ syscall_exit_to_kernel:
         mov      r15, [rel sc_saved_r15]
         mov      rsp, [rel sc_saved_kernel_rsp]
         ret                                            ; -> kernel_main
+
+; ---------------------------------------------------------------------------.
+; ring3_crash_abort : crash recovery for a Ring-3 fault.
+;   Called from exc_handler (panic.c) when a #GP/#PF carries a user CS
+;   (0x1B).  Unwinds to the kernel continuation switch_to_user() recorded -
+;   i.e. the instruction AFTER the `call switch_to_user` inside the shell's
+;   exec/gui path - so a faulting Ring-3 application (bad pointer, page
+;   fault, ...) returns control to the shell instead of halting the CPU.
+;   NO swapgs here: no syscall was in flight, so GS_BASE is still the
+;   user-state value (0) the kernel continuation expects.  sti re-arms
+;   IRQs (PIT + keyboard) exactly like the clean SYS_EXIT path.
+; ---------------------------------------------------------------------------
+ring3_crash_abort:
+        sti
+        mov      rbx, [rel sc_saved_rbx]
+        mov      rbp, [rel sc_saved_rbp]
+        mov      r12, [rel sc_saved_r12]
+        mov      r13, [rel sc_saved_r13]
+        mov      r14, [rel sc_saved_r14]
+        mov      r15, [rel sc_saved_r15]
+        mov      rsp, [rel sc_saved_kernel_rsp]
+        ret                                            ; -> shell, CPL 0
 
 ; ---------------------------------------------------------------------------.
 ; process_user_restart : trampoline a NEW process / fork CHILD is born into.

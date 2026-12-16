@@ -24,4 +24,8 @@ void           arp_request(uint32_t target_ip);
 int  arp_resolve(uint32_t ip, unsigned tries, unsigned wait_ms);
 void arp_print_table(void);
 
+/* Drop every cached entry.  A MAC rotation invalidates the whole table: the
+ * gateway mapping we learned under the old identity is stale afterwards. */
+void arp_flush(void);
+
 #endif /* MOP_ARP_H */

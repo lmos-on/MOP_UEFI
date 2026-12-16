@@ -24,6 +24,8 @@
 #      bin/init.elf      /bin/init - PID 1, libc printf/malloc demo, forks a
 #                        child, waits for its exec'd payload and exits 0
 #      bin/payload.elf   the binary init's child execs into; libc demo, exits 42
+#      bin/gui.elf       the standalone Ring-3 GUI (Step 13.1); the shell's
+#                        `gui` command loads it and jumps to CPL 3
 # =============================================================================
 import io
 import os
@@ -55,6 +57,22 @@ sniffer_path = os.path.join(ROOT, "sniffer.elf")
 with open(sniffer_path, "rb") as f:
     sniffer_data = f.read()
 
+gui_path = os.path.join(ROOT, "gui.elf")
+with open(gui_path, "rb") as f:
+    gui_data = f.read()
+
+dm_path = os.path.join(ROOT, "dm.elf")
+with open(dm_path, "rb") as f:
+    dm_data = f.read()
+
+hello_path = os.path.join(ROOT, "hello.ko.signed")
+with open(hello_path, "rb") as f:
+    hello_data = f.read()
+
+kpi_test_path = os.path.join(ROOT, "linuxkpi_test.ko.signed")
+with open(kpi_test_path, "rb") as f:
+    kpi_test_data = f.read()
+
 logo_path = os.path.join(ROOT, "logo.txt")
 with open(logo_path, "rb") as f:
     logo_data = f.read()
@@ -83,6 +101,10 @@ FILES = {
     "bin/payload.elf": payload_data,
     "bin/scan.elf": scan_data,
     "bin/sniffer.elf": sniffer_data,
+    "bin/gui.elf": gui_data,
+    "dm.elf": dm_data,
+    "hello.ko.signed": hello_data,
+    "linuxkpi_test.ko.signed": kpi_test_data,
     "logo.txt": logo_data,
     "sys_pc/README.txt": open(os.path.join(ROOT, "sys_pc/README.txt"), "rb").read(),
     "sys_mobile/README.txt": open(os.path.join(ROOT, "sys_mobile/README.txt"), "rb").read(),

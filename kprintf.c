@@ -24,12 +24,19 @@
 static spinlock_t s_kprintf_lock;
 
 /* Front-Row sink used by the digit/string helpers below. */
+/* GUI mode (Ring-3 owns the framebuffer): the kernel console MUST NOT paint
+ * onto the user's screen.  The framebuffer is the GUI's canvas then, so
+ * kprintf falls back to COM1-only, exactly like the silent-boot gate does.
+ * g_gui_mode is owned by kernel_events.c. */
+extern volatile uint8_t g_gui_mode;
+
 static void kputc(char c)
 {
     /* Silent boot: when g_verbose_boot == 0 the diagnostic stream goes to
      * COM1 (serial) only so the VGA screen stays clean for the logo/welcome.
-     * When g_verbose_boot == 1 (ESC held at boot) output hits both sinks. */
-    if (g_verbose_boot)
+     * When g_verbose_boot == 1 (ESC held at boot) output hits both sinks.
+     * When the GUI (Ring 3) owns the framebuffer the VGA side stays quiet. */
+    if (g_verbose_boot && !g_gui_mode)
         fb_putc(c, FB_DEF_FG, FB_DEF_BG);
     serial_putc(c);
 }

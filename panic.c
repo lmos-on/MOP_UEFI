@@ -1,7 +1,21 @@
 /* Migrated to UEFI on Friday, October 30, 2026 */
-/* MOP OS - Exception handler: dumps fault info to COM1, then halts. */
+/* MOP OS - Exception handler: dumps fault info to COM1.
+ *
+ * Ring-3 faults are RECOVERABLE: a #GP/#PF whose CS slot says CPL=3 (user
+ * mode, 0x1B) means a broken USER program - not a broken kernel.  Instead
+ * of halting the machine, the handler notifies COM1 and unwinds via
+ * ring3_crash_abort() back to the kernel call site (the shell's gui/exec
+ * path), which prints a recovery line and re-anchors the mop_8> prompt.
+ * g_ring3_fault records the event so callers can distinguish a clean
+ * SYS_EXIT from a crash.  Kernel-mode faults keep the old behaviour
+ * (dump + halt): the CPU is in an unknown state, halting is the only
+ * safe action. */
 #include <stdint.h>
 #include "serial.h"
+
+volatile uint8_t g_ring3_fault;   /* set by a recovered CPL=3 fault */
+
+void ring3_crash_abort(void);     /* syscall_entry.asm                     */
 
 static void serial_hex(uint64_t v)
 {
@@ -29,7 +43,8 @@ static void serial_dec(uint64_t v)
         serial_putc(buf[--i]);
 }
 
-void exc_handler(uint64_t vector, uint64_t error_code, uint64_t rip, uint64_t cr2)
+void exc_handler(uint64_t vector, uint64_t error_code, uint64_t rip, uint64_t cr2,
+                 uint64_t cs)
 {
     uint64_t cr3;
     __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
@@ -40,6 +55,8 @@ void exc_handler(uint64_t vector, uint64_t error_code, uint64_t rip, uint64_t cr
     serial_hex(error_code);
     serial_puts("\r\nRIP: ");
     serial_hex(rip);
+    serial_puts("\r\nCS: ");
+    serial_hex(cs);
     serial_puts("\r\nCR3: ");
     serial_hex(cr3);
     serial_puts("\r\n");
@@ -81,6 +98,17 @@ void exc_handler(uint64_t vector, uint64_t error_code, uint64_t rip, uint64_t cr
                 }
             }
         }
+    }
+    /* ---- Crash recovery: a fault raised by Ring-3 code (user CS, e.g. the
+     *     0x1B of our apps) kills only the app, never the machine.  Dump
+     *     says what happened on COM1, g_ring3_fault tells the shell, and
+     *     ring3_crash_abort() unwinds straight back to the kernel call site
+     *     (the instruction after `call switch_to_user`).  Kernel-mode
+     *     faults fall through to the halt as before. */
+    if ((cs & 3u) == 3u && (vector == 13u || vector == 14u)) {
+        serial_puts("!!! RING-3 FAULT - application killed; returning to the MOP shell !!!\r\n");
+        g_ring3_fault = 1u;
+        ring3_crash_abort();   /* never returns                                    */
     }
     serial_puts("Halting.\r\n");
     for (;;) {

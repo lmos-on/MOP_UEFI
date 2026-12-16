@@ -147,7 +147,7 @@ void vga_initialize(void)
     if (s_initialized_fb) {
         s_framebuffer_console = 1;
         s_cols = (uint16_t)fb_console_columns();
-        s_rows = VGA_HEIGHT;
+        s_rows = (uint16_t)fb_console_rows();   /* match the GOP console, not 80x25 */
     }
 
     s_attr = VGA_ATTR(VGA_DEF_FG, VGA_DEF_BG);
@@ -208,6 +208,17 @@ void vga_putc(char c)
         uint32_t fg = s_vga_colors[s_attr & 0x0Fu];
         uint32_t bg = s_vga_colors[(s_attr >> 4) & 0x07u];
         fb_putc(c, fg, bg);
+        /* Keep the legacy shadow cursor in lock-step with the framebuffer
+         * console so vga_backspace() (which syncs s_row/s_col itself) and
+         * vga_update_cursor() never disagree with where fb_putc() actually
+         * drew the glyph. */
+        {
+            int row = 0, col = 0;
+            fb_console_cursor(&row, &col);
+            s_row = (uint16_t)row;
+            s_col = (uint16_t)col;
+        }
+        vga_update_cursor();
         return;
     }
 

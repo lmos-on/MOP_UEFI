@@ -31,6 +31,12 @@
 #define SYS_GET_EVENT        34   /* sys_get_event(event_t*) -> 0 or -1 (empty)     */
 #define SYS_SET_GUI_MODE     35   /* sys_set_gui_mode(0|1) -> 0                     */
 
+/* Ring-3 file access: dm.elf reads /hello.ko.signed from the initrd and
+ * delivers it to SYS_LOAD_MODULE (kernel/events/syscall_ext.h). */
+#define SYS_OPEN_FILE    38   /* long sys_open_file(const char* path) -> fd / -1 */
+#define SYS_READ_FILE    39   /* long sys_read_file(int fd, void* buf, uint64_t len) -> bytes / 0 EOF / -1 */
+#define SYS_CLOSE_FILE   40   /* long sys_close_file(int fd) -> 0 / -1 */
+
 /* One argument-passing syscall trampoline (num=a1=a2=a3-style callers). */
 long syscall4(long num, long a1, long a2, long a3);
 

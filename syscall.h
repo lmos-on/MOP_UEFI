@@ -62,6 +62,14 @@
 #define SYS_SET_GUI_MODE     35   /* sys_set_gui_mode(0|1) -> 0                     */
 #define SYS_PRESENT_FRAMEBUFFER 36 /* sys_present_framebuffer(rgba, size) -> 0/-1  */
 
+/* Ring-3 file access (10/12): dm.elf reads /hello.ko.signed from the initrd
+ * and delivers it to SYS_LOAD_MODULE.  Mirrored verbatim in
+ * kernel/events/syscall_ext.h (identical token sequences - a translation
+ * unit that includes both headers sees no macro redefinition). */
+#define SYS_OPEN_FILE    38   /* long sys_open_file(const char* path) -> fd / -1 */
+#define SYS_READ_FILE    39   /* long sys_read_file(int fd, void* buf, uint64_t len) -> bytes / 0 EOF / -1 */
+#define SYS_CLOSE_FILE   40   /* long sys_close_file(int fd) -> 0 / -1 */
+
 /* Model-Specific Registers driving the fast syscall path. */
 #define MSR_EFER    0xC0000080ULL   /* Extended Feature Enable Register         */
 #define MSR_STAR    0xC0000081ULL   /* SYSCALL/SYSRET segment bases             */
@@ -82,6 +90,10 @@
 extern uint64_t sys_exit_code;
 extern uint32_t sys_exit_marker;
 extern uint32_t sys_dispatch_count; /* lifetime syscall_dispatch() invocations */
+/* Set to 1 by the exception handler when a CPL=3 fault was recovered
+ * (ring-3 crash); the shell's exec/gui paths read it to report crashes
+ * accurately.  Lives in panic.c. */
+extern volatile uint8_t g_ring3_fault;
 
 /* Step 8.2 promiscuous tap: net_receive() hands every incoming Ethernet
  * frame here before protocol demux; RAW sockets read it back via recv(). */

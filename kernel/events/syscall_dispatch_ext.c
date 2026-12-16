@@ -6,9 +6,14 @@
 #include "sched_preempt.h"
 #include "kprintf.h"
 #include "fat32.h"
+#include "vfs.h"
 #include "sys_pc/gop_vbe.h"
 #include "kernel_events.h"
 #include "vmm.h"
+#include "net.h"
+#include "heap.h"
+#include "lkm.h"
+#include "pci.h"
 
 /* ============================================================================
  *  Extended Syscall Dispatch (numbers 30-35)     
@@ -124,6 +129,118 @@ static uint64_t sys_fs_listdir(uint64_t buf_ptr, uint64_t buf_size, uint64_t a3)
     }
 
     return (uint64_t)count;
+}
+
+/* ---- Ring-3 file access (SYS_OPEN_FILE / SYS_READ_FILE / SYS_CLOSE_FILE) --
+ * dm.elf (the Ring-3 driver manager) has no direct VFS access: it uses these
+ * to pull the signed module image (/hello.ko.signed) out of the initrd and
+ * hand the bytes to SYS_LOAD_MODULE.  A tiny global fd table is enough - the
+ * single user process that uses it does so synchronously (no fork sharing). */
+#define RING3_FILE_FDS 8
+static struct {
+    vfs_node_t* node;
+    uint32_t    offset;
+    uint8_t     used;
+} g_ring3_files[RING3_FILE_FDS];
+
+static uint64_t sys_open_file_impl(uint64_t path_ptr, uint64_t a2, uint64_t a3)
+{
+    (void)a2; (void)a3;
+    sched_task_t* cur = sched_current();
+    uint64_t root_pml4;
+    char   path[128];
+    unsigned i;
+    vfs_node_t* node;
+
+    /* sched_current() can legitimately be NULL here (the LAPIC-preempt
+     * array g_sched_current[] is armed later than the PIT path a spawned
+     * task first runs on) - exactly the situation sys_load_module_impl
+     * already handles: fall back to the live CR3, since the kernel runs
+     * inside the caller's address space either way. */
+    if (cur) {
+        root_pml4 = cur->cr3;
+    } else {
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(root_pml4));
+        root_pml4 &= ~0xFFFULL;
+    }
+
+    if (!ptr_is_user_valid(root_pml4, (const void*)(uintptr_t)path_ptr, 1))
+        return (uint64_t)-1;
+
+    /* Bounded copy of the user path - same convention as copy_user_string
+     * in syscall.c (the kernel runs inside the caller's address space). */
+    for (i = 0; i + 1 < sizeof(path); i++) {
+        char c = ((const char*)(uintptr_t)path_ptr)[i];
+        path[i] = c;
+        if (c == '\0')
+            break;
+    }
+    path[i] = '\0';
+
+    node = vfs_resolve(vfs_root, path);
+    if (!node) {
+        kprintf("[DM-SYS] open: vfs_resolve('%s') failed\r\n", path);
+        return (uint64_t)-1;
+    }
+    if (node->flags & FS_DIRECTORY) {
+        kprintf("[DM-SYS] open: '%s' is a directory\r\n", path);
+        return (uint64_t)-1;
+    }
+
+    for (i = 0; i < RING3_FILE_FDS; i++) {
+        if (!g_ring3_files[i].used) {
+            g_ring3_files[i].node   = node;
+            g_ring3_files[i].offset = 0;
+            g_ring3_files[i].used   = 1;
+            kprintf("[DM-SYS] open('%s') -> fd=%u\r\n", path, (unsigned)i);
+            return (uint64_t)i;
+        }
+    }
+    kprintf("[DM-SYS] open: fd table full\r\n");
+    return (uint64_t)-1;   /* fd table full */
+}
+
+static uint64_t sys_read_file_impl(uint64_t fd, uint64_t buf_ptr, uint64_t len)
+{
+    sched_task_t* cur = sched_current();
+    uint64_t root_pml4;
+    uint32_t got;
+
+    if (fd >= (uint64_t)RING3_FILE_FDS || !g_ring3_files[fd].used)
+        return (uint64_t)-1;
+    if (len == 0)
+        return 0;
+    if (len > 0x10000u)
+        len = 0x10000u;   /* hard cap: 64 KiB per read */
+
+    /* Same sched_current() NULL fallback as sys_open_file_impl above. */
+    if (cur) {
+        root_pml4 = cur->cr3;
+    } else {
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(root_pml4));
+        root_pml4 &= ~0xFFFULL;
+    }
+    if (!ptr_is_user_valid(root_pml4, (const void*)(uintptr_t)buf_ptr, len))
+        return (uint64_t)-1;
+
+    /* vfs_read writes straight into the caller's buffer - same convention
+     * as sys_fs_listdir (kernel shares the caller's address space).  It
+     * clamps to the file size and returns 0 at EOF (initrd.c:122-125). */
+    got = vfs_read(g_ring3_files[fd].node, g_ring3_files[fd].offset,
+                   (uint32_t)len, (uint8_t*)(uintptr_t)buf_ptr);
+    g_ring3_files[fd].offset += got;
+    return (uint64_t)got;
+}
+
+static uint64_t sys_close_file_impl(uint64_t fd, uint64_t a2, uint64_t a3)
+{
+    (void)a2; (void)a3;
+    if (fd >= (uint64_t)RING3_FILE_FDS || !g_ring3_files[fd].used)
+        return (uint64_t)-1;
+    g_ring3_files[fd].node   = 0;
+    g_ring3_files[fd].offset = 0;
+    g_ring3_files[fd].used   = 0;
+    return 0;
 }
 
 static uint64_t sys_get_quota(uint64_t q_ptr, uint64_t a2, uint64_t a3)
@@ -539,6 +656,19 @@ static uint64_t sys_set_gui_mode_impl(uint64_t mode, uint64_t a2, uint64_t a3)
     return 0;
 }
 
+/* ---- Network / Wi-Fi status (real e1000 state) --------------------------- */
+
+static void copy_str(char* dst, unsigned cap, const char* src)
+{
+    unsigned i = 0;
+
+    while (i + 1u < cap && src[i]) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
 /* Decoupled mouse state: { int32_t x, y; uint8_t buttons; uint8_t pad[3]; } */
 static uint64_t sys_get_mouse_state_impl(uint64_t out_ptr, uint64_t a2,
                                          uint64_t a3)
@@ -567,11 +697,212 @@ static uint64_t sys_get_mouse_state_impl(uint64_t out_ptr, uint64_t a2,
     return 0;
 }
 
+/* ---- Step 13.4: network bridge backed by the real e1000 NIC --------------- */
+
+/* ---------------------------------------------------------------------------
+ *  QEMU exposes no 802.11 device, so the "Wi-Fi" menu is bound directly to
+ *  the one network interface the machine actually has: the e1000 Ethernet NIC
+ *  (user-net: 10.0.2.15/24, gateway 10.0.2.2).  SYS_WIFI_SCAN therefore
+ *  reports the LIVE link - its name, its real IPv4 address, the real gateway
+ *  and whether the link is up - instead of canned test networks, and
+ *  SYS_WIFI_CONNECT / SYS_DHCP_RENEW perform the kernel's lease renewal
+ *  (MAC rotation + gateway re-resolution).  Only the data source changed: the
+ *  syscall numbers and the wifi_net_t layout stay frozen.
+ * ------------------------------------------------------------------------- */
+
+/* The wired link is always "locked" and always at full strength. */
+#define ETH_SSID      "MOP Ethernet (WAN)"
+#define ETH_SIGNAL    100u
+#define ETH_SECURED   1u
+#define ETH_CHANNEL   1u
+
+/* Bounded copy of a NUL-terminated user string.  dst must hold max+1 bytes. */
+static void user_str_copy(uint64_t ptr, char* dst, uint32_t max)
+{
+    uint32_t i;
+
+    dst[0] = '\0';
+    if (!ptr)
+        return;
+
+    for (i = 0; i < max; i++) {
+        char c = *(const char*)(uintptr_t)(ptr + i);
+        dst[i] = c;
+        if (c == '\0')
+            return;
+    }
+    dst[max] = '\0';
+}
+
+/* Current address-space root: the scheduler TCB when the caller is a real
+ * task, otherwise the live CR3 (legacy switch_to_user() launches). */
+static uint64_t current_root_pml4(void)
+{
+    sched_task_t* cur = sched_current();
+    uint64_t root_pml4;
+
+    if (cur)
+        return cur->cr3;
+
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(root_pml4));
+    return root_pml4 & ~0xFFFULL;
+}
+
+/* SYS_WIFI_SCAN: fill the caller buffer with the single live link and
+ * return how many entries were written (1), or -1 on a bad pointer. */
+static uint64_t sys_wifi_scan_impl(uint64_t buf_ptr, uint64_t buf_size,
+                                    uint64_t a3)
+{
+    uint64_t root_pml4 = current_root_pml4();
+    wifi_net_t* dst;
+    const char* ip;
+    const char* gw;
+    unsigned i;
+
+    (void)a3;
+
+    if (buf_ptr == 0 || buf_size < sizeof(wifi_net_t))
+        return 0;
+
+    if (!ptr_is_user_valid(root_pml4, (const void*)(uintptr_t)buf_ptr,
+                           sizeof(wifi_net_t)))
+        return (uint64_t)-1;
+
+    dst = (wifi_net_t*)(uintptr_t)buf_ptr;
+
+    /* Field-by-field copy (the kernel is freestanding: a runtime-sized
+     * __builtin_memcpy would emit a call to memcpy). */
+    for (i = 0; i < sizeof(*dst); i++)
+        ((uint8_t*)dst)[i] = 0;
+    copy_str(dst->ssid, sizeof(dst->ssid), ETH_SSID);
+    dst->signal   = ETH_SIGNAL;
+    dst->secured  = ETH_SECURED;
+    dst->channel  = ETH_CHANNEL;
+
+    /* The live addresses, straight from the network layer.  net_ip_str() is
+     * double-buffered, so two calls never clobber each other. */
+    ip = net_ip_str(net_get_ip());
+    copy_str(dst->ip, sizeof(dst->ip), ip);
+    gw = net_ip_str(net_get_gateway());
+    copy_str(dst->gateway, sizeof(dst->gateway), gw);
+
+    /* The wired link is up: the e1000 NIC is present and the stack is up. */
+    dst->connected = 1u;
+
+    kprintf("[KERNEL] Wi-Fi scan: 1 network(s) reported (e1000, IP %s gw %s)\r\n",
+            dst->ip, dst->gateway);
+    return 1;
+}
+
+/* SYS_DHCP_RENEW: renew the interface lease on demand (MAC rotation +
+ * gateway re-resolution).  Returns 1 when the gateway answered. */
+static uint64_t sys_dhcp_renew_impl(uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    int ok;
+
+    (void)a1; (void)a2; (void)a3;
+
+    ok = net_dhcp_renew();
+    kprintf("[KERNEL] DHCP renew: %s\r\n",
+            ok ? "lease renewed" : "gateway unreachable");
+    return ok ? 1ull : 0ull;
+}
+
+/* SYS_WIFI_CONNECT: start the association.  The password is accepted (a
+ * locked AP needs one) but never echoed to the console - only the SSID is. */
+static uint64_t sys_wifi_connect_impl(uint64_t ssid_ptr, uint64_t pass_ptr,
+                                      uint64_t a3)
+{
+    uint64_t root_pml4 = current_root_pml4();
+    char ssid[33];
+    const char* name;
+
+    (void)a3;
+
+    ssid[0] = '\0';
+    if (ssid_ptr && ptr_is_user_valid(root_pml4,
+                                      (const void*)(uintptr_t)ssid_ptr, 32))
+        user_str_copy(ssid_ptr, ssid, 32);
+
+    name = ssid[0] ? ssid : "(unknown)";
+
+    if (pass_ptr && ptr_is_user_valid(root_pml4,
+                                      (const void*)(uintptr_t)pass_ptr, 1))
+        kprintf("[KERNEL] Connecting to Wi-Fi: %s (password supplied)\r\n", name);
+    else
+        kprintf("[KERNEL] Connecting to Wi-Fi: %s\r\n", name);
+
+    /* Real renewal: rotate the MAC (the network layer treats that as the
+     * DHCP lease renewal trigger) and re-resolve the gateway. */
+    net_dhcp_renew();
+
+    return 1;
+}
+
+/* ---- Step 13.x: SYS_LOAD_MODULE -------------------------------------------
+ *
+ *  Ring-3 driver manager delivers a module buffer:
+ *     [16-byte size header][ELF bytes][signature block]
+ *  The kernel verifies the signature, loads+relocates the ELF into Ring-0
+ *  memory, calls module_init(), and links it into the module list.
+ * ------------------------------------------------------------------------- */
+
+static uint64_t sys_load_module_impl(uint64_t buf_ptr, uint64_t buf_len,
+                                     uint64_t flags)
+{
+    (void)flags; /* future: dev-mode unsigned load */
+    sched_task_t* cur = sched_current();
+    uint64_t root_pml4;
+
+    if (cur) {
+        root_pml4 = cur->cr3;
+    } else {
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(root_pml4));
+        root_pml4 &= ~0xFFFULL;
+    }
+
+    if (buf_ptr == 0 || buf_len == 0 ||
+        !ptr_is_user_valid(root_pml4, (const void*)(uintptr_t)buf_ptr, buf_len)) {
+        kprintf("[LKM] SYS_LOAD_MODULE: invalid user buffer\r\n");
+        return (uint64_t)LKM_ERR_BAD_ELF;
+    }
+
+    /* Copy the user buffer into kernel memory so the loader has a stable,
+     * Ring-0-owned copy (the user buffer may be paged or freed after return). */
+    void* kbuf = kmalloc(buf_len);
+    if (!kbuf) {
+        kprintf("[LKM] SYS_LOAD_MODULE: kmalloc(%llu) failed\r\n",
+                (unsigned long long)buf_len);
+        return (uint64_t)LKM_ERR_NO_MEMORY;
+    }
+    {
+        const uint8_t* src = (const uint8_t*)(uintptr_t)buf_ptr;
+        uint8_t*       dst = (uint8_t*)kbuf;
+        uint64_t       i;
+        for (i = 0; i < buf_len; i++) dst[i] = src[i];
+    }
+
+    lkm_module_t* mod = 0;
+    int rc = lkm_load_module(kbuf, buf_len, &mod);
+
+    kfree(kbuf);
+
+    if (rc == 0) {
+        kprintf("[LKM] SYS_LOAD_MODULE: loaded module OK\r\n");
+    } else {
+        kprintf("[LKM] SYS_LOAD_MODULE: load failed (%d)\r\n", rc);
+    }
+    return (uint64_t)rc;
+}
+
 uint64_t syscall_dispatch_ext(uint64_t num, uint64_t a1, uint64_t a2,
                               uint64_t a3)
 {
     switch (num) {
     case SYS_FS_LISTDIR:   return sys_fs_listdir(a1, a2, a3);
+    case SYS_OPEN_FILE:    return sys_open_file_impl(a1, a2, a3);
+    case SYS_READ_FILE:    return sys_read_file_impl(a1, a2, a3);
+    case SYS_CLOSE_FILE:   return sys_close_file_impl(a1, a2, a3);
     case SYS_GET_QUOTA:    return sys_get_quota(a1, a2, a3);
     case SYS_SET_QUOTA:    return sys_set_quota(a1, a2, a3);
     case SYS_MAP_FRAMEBUFFER: return sys_map_framebuffer_impl(a1);
@@ -581,7 +912,22 @@ uint64_t syscall_dispatch_ext(uint64_t num, uint64_t a1, uint64_t a2,
         return sys_present_framebuffer_impl(a1, a2, a3);
     case SYS_GET_MOUSE_STATE:
         return sys_get_mouse_state_impl(a1, a2, a3);
+    case SYS_WIFI_SCAN:    return sys_wifi_scan_impl(a1, a2, a3);
+    case SYS_WIFI_CONNECT: return sys_wifi_connect_impl(a1, a2, a3);
+    case SYS_DHCP_RENEW:   return sys_dhcp_renew_impl(a1, a2, a3);
+    case SYS_LOAD_MODULE:  return sys_load_module_impl(a1, a2, a3);
+    case SYS_PCI_READ: {
+        /* PCI config read for Ring-3 device discovery. */
+        uint8_t bus  = (uint8_t)a1;
+        uint8_t slot = (uint8_t)a2;
+        uint8_t func = (uint8_t)a3;
+        /* a3 is used for func; offset would need a 4th arg - we only have 3.
+         * We read offset 0x00 (Vendor/Device ID) by default. */
+        uint32_t val = pci_read_u32(bus, slot, func, 0x00);
+        return (uint64_t)val;
+    }
     default:
         return -1;
     }
 }
+    
